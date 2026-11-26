@@ -155,6 +155,135 @@ export async function findOrCreateContact(
   return { id: created.id, created: true };
 }
 
+/** Limits for the `fields` object accepted by `POST /api/v1/contacts`. */
+export const MAX_API_FIELDS = 30;
+export const MAX_API_FIELD_NAME = 60;
+export const MAX_API_FIELD_VALUE = 1000;
+
+/**
+ * Validate and normalise the `fields` object of a contact upsert:
+ * `{ "Field name": "value" }`. Names are trimmed, values are trimmed
+ * strings (numbers and booleans are stringified), empty values are
+ * dropped so an import never wipes a value it simply did not carry.
+ * Returns `null` when `fields` was not sent at all.
+ */
+export function normalizeFieldInput(raw: unknown): Record<string, string> | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ContactError("'fields' must be an object of field name to value", 400);
+  }
+  const out: Record<string, string> = {};
+  for (const [key, rawValue] of Object.entries(raw as Record<string, unknown>)) {
+    const name = key.trim();
+    if (!name || rawValue === undefined || rawValue === null) continue;
+    if (name.length > MAX_API_FIELD_NAME) {
+      throw new ContactError(`Field name is too long (max ${MAX_API_FIELD_NAME} characters)`, 400);
+    }
+    let value: string;
+    if (typeof rawValue === 'string') value = rawValue.trim();
+    else if (typeof rawValue === 'number' || typeof rawValue === 'boolean') value = String(rawValue);
+    else throw new ContactError(`Field '${name}' must be a string`, 400);
+    if (!value) continue;
+    out[name] = value.slice(0, MAX_API_FIELD_VALUE);
+  }
+  if (Object.keys(out).length > MAX_API_FIELDS) {
+    throw new ContactError(`Too many fields (max ${MAX_API_FIELDS})`, 400);
+  }
+  return out;
+}
+
+/**
+ * Upsert a contact's custom field values by field *name* (case-
+ * insensitive). Fields the account does not have yet are created as
+ * text fields, so a new sheet column simply becomes a new field.
+ * Only the given fields are written; other values are left untouched.
+ */
+export async function setContactFieldsByName(
+  db: SupabaseClient,
+  accountId: string,
+  auditUserId: string,
+  contactId: string,
+  fields: Record<string, string>
+): Promise<void> {
+  const names = Object.keys(fields);
+  if (names.length === 0) return;
+
+  const readFields = async () => {
+    const { data, error } = await db
+      .from('custom_fields')
+      .select('id, field_name')
+      .eq('account_id', accountId);
+    if (error) throw new ContactError('Failed to read custom fields', 500);
+    const map = new Map<string, string>();
+    for (const row of (data ?? []) as { id: string; field_name: string }[]) {
+      const key = String(row.field_name).trim().toLowerCase();
+      if (!map.has(key)) map.set(key, row.id);
+    }
+    return map;
+  };
+
+  let idByKey = await readFields();
+  const missing = names.filter((n) => !idByKey.has(n.toLowerCase()));
+  if (missing.length > 0) {
+    const { error } = await db.from('custom_fields').insert(
+      missing.map((field_name) => ({
+        account_id: accountId,
+        user_id: auditUserId,
+        field_name,
+        field_type: 'text',
+      }))
+    );
+    if (error) console.error('[api/v1/contacts] custom field create error:', error);
+    // Re-read either way: covers a concurrent request that created the
+    // same field first, and keeps the first field when names collide.
+    idByKey = await readFields();
+  }
+
+  const rows = names
+    .map((n) => ({
+      contact_id: contactId,
+      custom_field_id: idByKey.get(n.toLowerCase()),
+      value: fields[n],
+    }))
+    .filter((r): r is { contact_id: string; custom_field_id: string; value: string } =>
+      Boolean(r.custom_field_id)
+    );
+  if (rows.length === 0) return;
+
+  const { error } = await db
+    .from('contact_custom_values')
+    .upsert(rows, { onConflict: 'contact_id,custom_field_id' });
+  if (error) {
+    console.error('[api/v1/contacts] custom value upsert error:', error);
+    throw new ContactError('Failed to save custom fields', 500);
+  }
+}
+
+/**
+ * Give an existing contact a real name when it only has its phone
+ * number as a placeholder (contacts created from an inbound message
+ * start that way). A name someone already set is never overwritten.
+ */
+export async function fillPlaceholderName(
+  db: SupabaseClient,
+  accountId: string,
+  contactId: string,
+  name: string
+): Promise<void> {
+  const clean = name.trim();
+  if (!clean) return;
+  const { data } = await db
+    .from('contacts')
+    .select('name, phone')
+    .eq('account_id', accountId)
+    .eq('id', contactId)
+    .maybeSingle();
+  if (!data) return;
+  const current = String(data.name ?? '').trim();
+  if (current && current !== String(data.phone ?? '').trim()) return;
+  await db.from('contacts').update({ name: clean }).eq('account_id', accountId).eq('id', contactId);
+}
+
 /**
  * Replace a contact's tags to exactly match `tagNames` (case-
  * insensitive; missing tags are created). Pass `[]` to clear all tags.

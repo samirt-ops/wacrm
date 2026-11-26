@@ -5,6 +5,8 @@ const mocks = vi.hoisted(() => ({
   setContactTags: vi.fn(),
   addContactTags: vi.fn(),
   getContactById: vi.fn(),
+  setContactFieldsByName: vi.fn(),
+  fillPlaceholderName: vi.fn(),
 }));
 
 vi.mock('@/lib/auth/api-context', () => ({
@@ -21,6 +23,8 @@ vi.mock('@/lib/api/v1/contacts', async (importOriginal) => ({
   setContactTags: mocks.setContactTags,
   addContactTags: mocks.addContactTags,
   getContactById: mocks.getContactById,
+  setContactFieldsByName: mocks.setContactFieldsByName,
+  fillPlaceholderName: mocks.fillPlaceholderName,
 }));
 
 import { POST } from './route';
@@ -77,5 +81,41 @@ describe('POST /api/v1/contacts tags', () => {
 
     expect(mocks.addContactTags).not.toHaveBeenCalled();
     expect(mocks.setContactTags).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/v1/contacts fields', () => {
+  it('saves named custom fields, dropping empty values', async () => {
+    mocks.findOrCreateContact.mockResolvedValue({ id: 'c3', created: true });
+
+    const res = await POST(
+      createRequest({
+        phone: '+919876543210',
+        fields: { 'MBBS stage': ' Final year ', City: '', Score: 7, Empty: null },
+      })
+    );
+
+    expect(res.status).toBe(201);
+    expect(mocks.setContactFieldsByName).toHaveBeenCalledWith({}, 'account-1', 'owner-1', 'c3', {
+      'MBBS stage': 'Final year',
+      Score: '7',
+    });
+    expect(mocks.fillPlaceholderName).not.toHaveBeenCalled();
+  });
+
+  it('rejects a non-object fields value before creating anything', async () => {
+    const res = await POST(createRequest({ phone: '+919876543210', fields: ['x'] }));
+
+    expect(res.status).toBe(400);
+    expect(mocks.findOrCreateContact).not.toHaveBeenCalled();
+  });
+
+  it('fills a placeholder name on an existing contact', async () => {
+    mocks.findOrCreateContact.mockResolvedValue({ id: 'c1', created: false });
+
+    await POST(createRequest({ phone: '+919876543210', name: 'Aisha Khan' }));
+
+    expect(mocks.fillPlaceholderName).toHaveBeenCalledWith({}, 'account-1', 'c1', 'Aisha Khan');
+    expect(mocks.setContactFieldsByName).not.toHaveBeenCalled();
   });
 });

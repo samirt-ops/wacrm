@@ -19,14 +19,12 @@ import {
 import {
   CONTACT_SELECT,
   serializeContact,
-  findOrCreateContact,
-  setContactTags,
-  addContactTags,
   getContactById,
   resolveAuditUserId,
   ContactError,
   contactSearchFilter,
 } from '@/lib/api/v1/contacts';
+import { parseContactPayload, upsertContactPayload } from '@/lib/api/v1/contact-upsert';
 
 export async function GET(request: Request) {
   try {
@@ -96,43 +94,22 @@ export async function POST(request: Request) {
   try {
     const ctx = await requireApiKey(request, 'contacts:write');
 
-    const body = (await request.json().catch(() => null)) as Record<
-      string,
-      unknown
-    > | null;
+    const body = (await request.json().catch(() => null)) as unknown;
     if (!body || typeof body !== 'object') {
       return fail('bad_request', 'Request body must be a JSON object', 400);
     }
 
-    const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
-    if (!phone) {
-      return fail('bad_request', "'phone' is required", 400);
-    }
+    // Validate before writing anything, so a bad payload never leaves a
+    // half-created contact behind.
+    const payload = parseContactPayload(body);
 
     const auditUserId = await resolveAuditUserId(ctx.supabase, ctx.accountId);
-
-    const { id, created } = await findOrCreateContact(
+    const { id, created } = await upsertContactPayload(
       ctx.supabase,
       ctx.accountId,
       auditUserId,
-      {
-        phone,
-        name: typeof body.name === 'string' ? body.name : undefined,
-        email: typeof body.email === 'string' ? body.email : undefined,
-        company: typeof body.company === 'string' ? body.company : undefined,
-      }
+      payload
     );
-
-    if (Array.isArray(body.tags)) {
-      const applyTags = created ? setContactTags : addContactTags;
-      await applyTags(
-        ctx.supabase,
-        ctx.accountId,
-        auditUserId,
-        id,
-        body.tags.filter((t): t is string => typeof t === 'string')
-      );
-    }
 
     const contact = await getContactById(ctx.supabase, ctx.accountId, id);
     return ok(contact, created ? 201 : 200);

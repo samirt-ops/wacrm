@@ -206,6 +206,41 @@ unchanged and `tags` are **added** to the tags it already has (none are
 removed); use `PATCH` to replace its tags. The response body is the serialized contact (same shape as the
 list rows above).
 
+`fields` (optional) is an object of custom field name to value, for
+example `{"City": "Pune", "MBBS stage": "Intern"}`. Up to 30 fields per
+contact; names up to 60 characters, values up to 1000. A field name the
+account doesn't have yet is created as a text field (names match
+case-insensitively); numbers and booleans are stored as text, and empty
+values are skipped, so a blank cell never wipes a saved value. If an
+existing contact's name is empty or is just its phone number, a `name`
+you send fills it in; a real name already saved is never overwritten.
+
+### `POST /api/v1/contacts/bulk`
+
+Create or update up to 50 contacts in one call. Scope: `contacts:write`.
+Body: `{"contacts": [ ... ]}`, where each item is the same object as
+`POST /api/v1/contacts` (`phone`, `name`, `email`, `company`, `tags`,
+`fields`) and follows the same find-or-create rules. Items run in order,
+so a phone listed twice in one batch still ends up as one contact. A bad
+item doesn't fail the batch; the response always returns `200` with a
+result per item:
+
+```json
+{
+  "data": {
+    "summary": { "total": 3, "created": 1, "updated": 1, "failed": 1 },
+    "results": [
+      { "index": 0, "ok": true, "id": "…", "created": true },
+      { "index": 1, "ok": true, "id": "…", "created": false },
+      { "index": 2, "ok": false, "error": "'phone' is required" }
+    ]
+  }
+}
+```
+
+The whole call counts once against the per-key rate limit, so syncing a
+sheet in batches of 50 is far cheaper than one request per row.
+
 ### `GET` / `PATCH /api/v1/contacts/{id}`
 
 Read or update one contact. Scopes: `contacts:read` / `contacts:write`.
